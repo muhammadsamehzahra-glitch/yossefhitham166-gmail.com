@@ -9,6 +9,7 @@ import streamlit as st
 
 import gemini_analysis as ga
 import quiz_generation as qg
+from app_logic import isolate_bidi
 
 CARDS = "بطاقات المراجعة"
 PRACTICE = "تمارين اختيار من متعدد"
@@ -135,12 +136,59 @@ def load_items(get_db_connection, file_id, mode):
         items = []
         for row in rows:
             item = dict(row)
-            item["options"] = json.loads(item.pop("options_json"))
-            item["pages"] = json.loads(item.pop("pages_json"))
+            try:
+                options = json.loads(item.pop("options_json"))
+                pages = json.loads(item.pop("pages_json"))
+            except (ValueError, TypeError):
+                ga.logger.warning("Skipped unreadable review item")
+                continue
+            if not isinstance(options, list) or not isinstance(pages, list):
+                ga.logger.warning("Skipped review item with a non-list payload")
+                continue
+            item["options"], item["pages"] = options, pages
             items.append(item)
         return items
     finally:
         conn.close()
+
+
+def course_review_summary(get_db_connection):
+    """Per-course card counts and the latest card self-assessment, for performance and planning.
+
+    A read failure returns an empty summary so the performance and study-plan pages still render.
+    """
+    conn = None
+    try:
+        conn = get_db_connection()
+        rows = conn.execute("""
+            SELECT ri.course_id,
+                (SELECT e.outcome FROM review_events e WHERE e.item_id=ri.item_id AND e.mode='cards'
+                    ORDER BY e.rowid DESC LIMIT 1) AS card_outcome,
+                (SELECT e.reviewed_at FROM review_events e WHERE e.item_id=ri.item_id AND e.mode='cards'
+                    ORDER BY e.rowid DESC LIMIT 1) AS card_reviewed_at
+            FROM review_items ri
+        """).fetchall()
+    except sqlite3.Error:
+        ga.logger.warning("Review summary could not be read")
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+    summary = {}
+    for course_id, card_outcome, card_reviewed_at in rows:
+        course = summary.setdefault(course_id, {
+            "cards_total": 0, "cards_mastered": 0, "cards_needs_review": 0,
+            "last_reviewed_at": None, "last_outcome": None,
+        })
+        course["cards_total"] += 1
+        if card_outcome == 1:
+            course["cards_mastered"] += 1
+        elif card_outcome == 0:
+            course["cards_needs_review"] += 1
+        if card_reviewed_at and (course["last_reviewed_at"] is None
+                                 or card_reviewed_at > course["last_reviewed_at"]):
+            course["last_reviewed_at"], course["last_outcome"] = card_reviewed_at, card_outcome
+    return summary
 
 
 def save_event(get_db_connection, event):
@@ -255,7 +303,8 @@ def show_review_page(courses, load_files, get_course_dir, is_safe_path, get_db_c
         st.info("أضف مقررًا وارفع محاضرة PDF من صفحة المقررات أولًا.")
         return
     names = {course["id"]: course["name"] for course in courses}
-    course_id = st.selectbox("مقرر المراجعة", list(names), format_func=lambda cid: names[cid], key="review_course")
+    course_id = st.selectbox("مقرر المراجعة", list(names), format_func=lambda cid: isolate_bidi(names[cid]),
+                             key="review_course")
     files, corrupted = load_files(course_id)
     if corrupted or files is None:
         st.error("تعذّرت قراءة ملفات المقرر.")
@@ -264,7 +313,9 @@ def show_review_page(courses, load_files, get_course_dir, is_safe_path, get_db_c
     if not ready:
         st.info("لا توجد محاضرة بنص قابل للاستخراج. ارفع PDF نصيًا؛ الملفات المصورة تحتاج OCR غير المتاح حاليًا.")
         return
-    file_id = st.selectbox("محاضرة المراجعة", list(ready), format_func=lambda fid: ready[fid]["original_name"], key="review_file_" + course_id)
+    file_id = st.selectbox("محاضرة المراجعة", list(ready),
+                           format_func=lambda fid: isolate_bidi(ready[fid]["original_name"]),
+                           key="review_file_" + course_id)
     if st.session_state.get("review_mode") not in (CARDS, PRACTICE):
         # Clicking the selected option clears a segmented control; keep the last chosen mode instead.
         st.session_state["review_mode"] = st.session_state.get("review_last_mode", CARDS)

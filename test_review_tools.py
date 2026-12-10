@@ -109,16 +109,47 @@ class ReviewStorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.save_items(self.connect, "other", "f", review.question_items(sample_questions()))
 
+    def test_corrupt_card_is_skipped_and_the_rest_stay_loadable(self):
+        cards = review.make_source_cards("=== صفحة 1 ===\nFirst card.\n=== صفحة 2 ===\nSecond card.")
+        review.save_items(self.connect, "c", "f", cards)
+        items = review.load_items(self.connect, "f", "cards")
+        self.assertEqual(len(items), 2)
+        with closing(self.connect()) as conn:
+            conn.execute("UPDATE review_items SET options_json='{not json' WHERE item_id=?", (items[0]["item_id"],))
+            conn.commit()
+        remaining = review.load_items(self.connect, "f", "cards")
+        self.assertEqual([item["item_id"] for item in remaining], [items[1]["item_id"]])
+
+    def test_course_review_summary_counts_cards_and_latest_rating(self):
+        cards = review.make_source_cards("=== صفحة 1 ===\nFirst card.\n=== صفحة 2 ===\nSecond card.")
+        review.save_items(self.connect, "c", "f", cards)
+        items = review.load_items(self.connect, "f", "cards")
+        review.save_event(self.connect, {"event_id": "e1", "item_id": items[0]["item_id"],
+                                         "mode": "cards", "outcome": False})
+        review.save_event(self.connect, {"event_id": "e2", "item_id": items[1]["item_id"],
+                                         "mode": "cards", "outcome": True})
+        with closing(self.connect()) as conn:
+            conn.execute("UPDATE review_events SET reviewed_at='2026-12-09T10:00:00' WHERE event_id='e1'")
+            conn.execute("UPDATE review_events SET reviewed_at='2026-12-09T11:00:00' WHERE event_id='e2'")
+            conn.commit()
+        summary = review.course_review_summary(self.connect)
+        self.assertEqual(summary["c"]["cards_total"], 2)
+        self.assertEqual(summary["c"]["cards_mastered"], 1)
+        self.assertEqual(summary["c"]["cards_needs_review"], 1)
+        self.assertIsNotNone(summary["c"]["last_reviewed_at"])
+        self.assertEqual(summary["c"]["last_outcome"], 1)
+
 
 class ReviewUITests(unittest.TestCase):
     course_id = test_ui.AppRegressionTests.course_id
     file_id = test_ui.AppRegressionTests.file_id
+    LECTURE = test_ui.AppRegressionTests.LECTURE
     load = test_ui.AppRegressionTests.load
 
     def setUp(self):
         test_ui.AppRegressionTests.setUp(self)
         directory = self.root / "data" / "course_files" / self.course_id
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
         (directory / (self.file_id + "_text.txt")).write_text("=== صفحة 1 ===\nManufacturing transforms raw materials into products.", encoding="utf-8")
 
     def connect(self):

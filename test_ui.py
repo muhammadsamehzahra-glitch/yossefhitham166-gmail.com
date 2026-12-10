@@ -1,6 +1,7 @@
 import builtins
 import hashlib
 import io
+import json
 import shutil
 import sqlite3
 import tempfile
@@ -22,7 +23,7 @@ class AppRegressionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        for name in ("app.py", "app_logic.py", "gemini_analysis.py", "quiz_generation.py", "review_tools.py", "chat_page.py"):
+        for name in ("app.py", "app_logic.py", "gemini_analysis.py", "quiz_generation.py", "review_tools.py", "chat_page.py", "study_plan.py"):
             shutil.copyfile(Path(__file__).with_name(name), self.root / name)
         (self.root / "data").mkdir()
         self.db = self.root / "data" / "study_buddy.db"
@@ -42,6 +43,11 @@ class AppRegressionTests(unittest.TestCase):
                 self.file_id, self.course_id, "lecture.pdf", self.file_id + ".pdf",
                 self.file_id + "_text.txt", "fixture-hash", 0, "now", "Processed Successfully", 1, "[]", ""))
             conn.commit()
+        AppRegressionTests.write_lecture(self)
+
+    @property
+    def text_path(self):
+        return self.root / 'data' / 'course_files' / self.course_id / (self.file_id + '_text.txt')
 
     def load(self):
         app = AppTest.from_file(str(self.root / "app.py")).run(timeout=30)
@@ -127,6 +133,7 @@ class AppRegressionTests(unittest.TestCase):
             conn.execute("DELETE FROM course_files")
             conn.commit()
         course_dir = self.root / "data" / "course_files" / self.course_id
+        shutil.rmtree(course_dir, ignore_errors=True)
         course_dir.mkdir(parents=True)
         app = self.load()
         app.radio[0].set_value("📖 المقررات").run()
@@ -140,6 +147,7 @@ class AppRegressionTests(unittest.TestCase):
             conn.execute("DELETE FROM course_files")
             conn.commit()
         course_dir = self.root / "data" / "course_files" / self.course_id
+        shutil.rmtree(course_dir, ignore_errors=True)
         course_dir.mkdir(parents=True)
         leftover = course_dir / "student-notes.txt"
         leftover.write_text("keep my notes", encoding="utf-8")
@@ -205,10 +213,29 @@ class AppRegressionTests(unittest.TestCase):
         self.assertFalse(app.exception)
         return call
 
+    def add_ready_lecture(self, course_id, course_name, file_id, original_name, text, exam_date):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute('INSERT INTO courses VALUES (?,?,?,?,?)', (
+                course_id, course_name, exam_date.isoformat(), 'now', 'now'))
+            conn.execute('INSERT INTO course_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (
+                file_id, course_id, original_name, file_id + '.pdf',
+                file_id + '_text.txt', 'hash-' + file_id, 0, 'now',
+                'Processed Successfully', 1, '[]', ''))
+            conn.commit()
+        course_dir = self.root / 'data' / 'course_files' / course_id
+        course_dir.mkdir(parents=True, exist_ok=True)
+        (course_dir / (file_id + '_text.txt')).write_text(text, encoding='utf-8')
+
+    def submit_home_question(self, app, text):
+        app.text_input(key='home_prompt').set_value(text)
+        app.button(key='FormSubmitter:home_prompt_form-↑').click().run()
+        self.assertFalse(app.exception)
+
     def test_chat_answer_cites_file_and_pages(self):
-        self.write_lecture()
         app = self.open_chat()
-        call = self.send(app, 'ما هي السباكة؟', {'found': True, 'answer': 'السباكة صب المعدن في قالب.', 'pages': [3, 99]})
+        call = self.send(app, 'ما هي السباكة؟', {
+            'found': True, 'answer': 'السباكة صب المعدن في قالب.',
+            'quote': 'السباكة تعتمد على صب المعدن المصهور في قالب.', 'pages': [3, 99]})
         call.assert_called_once()
         prompt = call.call_args.args[2]
         self.assertIn('السباكة', prompt)
@@ -217,9 +244,21 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual([m['role'] for m in messages], ['user', 'assistant'])
         self.assertEqual(messages[0]['content'], 'ما هي السباكة؟')
         self.assertEqual(messages[1]['pages'], [3])
+        self.assertEqual(messages[1]['quote'], 'السباكة تعتمد على صب المعدن المصهور في قالب.')
         self.assertEqual(messages[1]['source_file'], 'lecture.pdf')
         self.assertEqual(len(app.chat_message), 2)
         self.assertTrue(any('lecture.pdf' in c.value and '3' in c.value for c in app.caption))
+        self.assertTrue(any('اقتباس من المحاضرة' in c.value and 'السباكة' in c.value for c in app.caption))
+
+    def test_chat_rejects_an_answer_that_does_not_quote_the_lecture(self):
+        app = self.open_chat()
+        self.send(app, 'ما هي السباكة؟', {'found': True, 'answer': 'جواب مخترع', 'quote': 'جملة ليست في المحاضرة'})
+        reply = app.session_state['chat_messages'][1]
+        self.assertTrue(reply['error'])
+        self.assertFalse(reply['found'])
+        self.assertEqual(reply['content'], '⚠️ رد المزود لم يقتبس من نص المحاضرة، فتم رفضه. أعد المحاولة '
+                                            'أو اسأل بصياغة أقرب لكلمات المحاضرة.')
+        self.assertFalse(any('المصدر' in c.value for c in app.caption))
 
     def test_chat_says_clearly_when_answer_is_not_in_text(self):
         self.write_lecture()
@@ -240,6 +279,7 @@ class AppRegressionTests(unittest.TestCase):
 
     def test_chat_missing_text_file_never_calls_provider(self):
         app = self.open_chat()
+        self.text_path.unlink()
         call = self.send(app, 'ما هي السباكة؟', {'found': True, 'answer': 'x', 'pages': []})
         call.assert_not_called()
         self.assertTrue(app.session_state['chat_messages'][1]['error'])
@@ -397,6 +437,153 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual(self.db_digest(), before)
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM courses').fetchone()[0], 1)
+
+    later_course_id = '00000000-0000-4000-8000-000000000011'
+    later_file_id = '00000000-0000-4000-8000-000000000012'
+    LATER_LECTURE = (
+        '=== صفحة 1 ===\n'
+        'LATER_SOURCE_MARKER النص الخاص بالمحاضرة المتأخرة فقط.\n'
+    )
+    HOME_QUESTION = 'ما النص الخاص بالمحاضرة المتأخرة؟'
+
+    def seed_later_course(self):
+        self.add_ready_lecture(
+            self.later_course_id, 'Later course', self.later_file_id, 'later-lecture.pdf',
+            self.LATER_LECTURE, date.today() + timedelta(days=30))
+
+    def provider_patches(self, data=None):
+        if data is None:
+            data = {'found': False}
+        return (
+            patch('chat_page._make_client', return_value=(object(), None, None)),
+            patch('gemini_analysis._call_json', return_value=(data, None)),
+        )
+
+    def test_home_question_waits_for_the_selected_lecture(self):
+        self.seed_later_course()
+        answer = {
+            'found': True,
+            'answer': 'هذا نص المحاضرة المتأخرة.',
+            'quote': 'LATER_SOURCE_MARKER النص الخاص بالمحاضرة المتأخرة فقط.',
+            'pages': [1],
+        }
+        make, call_patch = self.provider_patches(answer)
+        with make, call_patch as call:
+            app = self.load()
+            self.submit_home_question(app, self.HOME_QUESTION)
+            call.assert_not_called()
+            self.assertEqual(app.session_state.get('home_chat_pending'), self.HOME_QUESTION)
+            self.assertNotIn('home_chat_prompt', app.session_state)
+            self.assertIn(self.HOME_QUESTION, [item.value for item in app.get('text')])
+            app.selectbox(key='chat_course').select(self.later_course_id).run()
+            self.assertFalse(app.exception)
+            call.assert_not_called()
+            self.assertEqual(app.session_state.get('chat_course'), self.later_course_id)
+            self.assertEqual(app.session_state.get('chat_file_' + self.later_course_id), self.later_file_id)
+            shown = ' '.join(item.value for item in app.caption)
+            self.assertIn('Later course', shown)
+            self.assertIn('later-lecture.pdf', shown)
+            self.assertIn('لم يُرسل بعد', ' '.join(item.value for item in app.info))
+            app.button(key='home_chat_confirm').click().run()
+            self.assertFalse(app.exception)
+        call.assert_called_once()
+        prompt = call.call_args.args[2]
+        self.assertIn(self.HOME_QUESTION, prompt)
+        self.assertIn('LATER_SOURCE_MARKER', prompt)
+        self.assertNotIn('التصنيع هو تحويل المواد الخام', prompt)
+        self.assertNotIn('home_chat_pending', app.session_state)
+        self.assertNotIn('home_chat_prompt', app.session_state)
+        messages = app.session_state['chat_messages']
+        self.assertEqual(messages[0]['content'], self.HOME_QUESTION)
+        self.assertEqual(messages[0]['file_id'], self.later_file_id)
+        self.assertEqual(messages[1]['source_file'], 'later-lecture.pdf')
+        self.assertEqual(messages[1]['pages'], [1])
+
+    def test_home_question_change_or_cancel_does_not_send(self):
+        self.seed_later_course()
+        pending = 'سؤال الصفحة الرئيسية المعلّق'
+        make, call_patch = self.provider_patches()
+        with make, call_patch as call:
+            app = self.load()
+            self.submit_home_question(app, pending)
+            app.selectbox(key='chat_course').select(self.later_course_id).run()
+            app.selectbox(key='chat_course').select(self.course_id).run()
+            self.assertFalse(app.exception)
+            call.assert_not_called()
+            self.assertEqual(app.session_state.get('home_chat_pending'), pending)
+            self.assertEqual(app.session_state.get('chat_messages', []), [])
+            app.button(key='home_chat_cancel').click().run()
+            self.assertFalse(app.exception)
+            call.assert_not_called()
+            self.assertNotIn('home_chat_pending', app.session_state)
+            self.assertNotIn('home_chat_prompt', app.session_state)
+            app.selectbox(key='chat_course').select(self.later_course_id).run()
+            app.selectbox(key='chat_file_' + self.later_course_id).select(self.later_file_id).run()
+            self.assertFalse(app.exception)
+            call.assert_not_called()
+            self.assertEqual(app.session_state.get('chat_messages', []), [])
+            app.chat_input(key='chat_input_box').set_value('سؤال مباشر').run()
+            self.assertFalse(app.exception)
+        call.assert_called_once()
+        prompt = call.call_args.args[2]
+        self.assertIn('سؤال مباشر', prompt)
+        self.assertNotIn(pending, prompt)
+        self.assertIn('LATER_SOURCE_MARKER', prompt)
+        self.assertEqual(app.session_state['chat_messages'][0]['content'], 'سؤال مباشر')
+        self.assertEqual(app.session_state['chat_messages'][0]['file_id'], self.later_file_id)
+
+    def set_exam_in(self, days):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE courses SET exam_date=?", ((date.today() + timedelta(days=days)).isoformat(),))
+            conn.commit()
+
+    def seed_attempt(self, topic='السباكة', score=1):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("INSERT INTO quiz_attempts (attempt_id, course_id, file_id, original_name, "
+                         "questions_json, answers_json, score, total_questions, attempted_at) "
+                         "VALUES (?,?,?,?,?,?,?,?,?)", (
+                             'ui-plan-attempt', self.course_id, self.file_id, 'lecture.pdf',
+                             json.dumps([{'question': 'س', 'options': ['أ', 'ب', 'ج', 'د'],
+                                          'correct_index': 0, 'explanation': '', 'topic': topic}]),
+                             json.dumps([0]), score, 1, '2026-12-09 10:00:00'))
+            conn.commit()
+
+    def test_study_plan_shows_days_left_and_weak_topics(self):
+        self.set_exam_in(3)
+        app = self.load()
+        app.radio[0].set_value('🗓️ خطة المذاكرة').run()
+        self.assertFalse(app.exception)
+        shown = [t.value for t in app.get('text')]
+        self.assertTrue(any('Test course' in line and 'باقي 3 يوم' in line for line in shown))
+        self.assertTrue(any('مفيش بيانات كفاية' in c.value for c in app.caption))
+        self.seed_attempt()
+        app.run()
+        shown = [t.value for t in app.get('text')]
+        self.assertTrue(any('راجع هذه الموضوعات أولًا' in line for line in shown))
+        self.assertTrue(any('السباكة — صحّحت 1 من 1' in line for line in shown))
+
+    def test_study_plan_says_when_no_exam_is_upcoming(self):
+        app = self.load()
+        app.radio[0].set_value('🗓️ خطة المذاكرة').run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any('كل الامتحانات المسجلة انتهت' in i.value for i in app.info))
+
+    def test_performance_page_lists_saved_attempts_and_topics(self):
+        app = self.load()
+        self.seed_attempt()
+        app.radio[0].set_value('📈 متابعة الأداء').run()
+        self.assertFalse(app.exception)
+        shown = [t.value for t in app.get('text')]
+        self.assertTrue(any('lecture.pdf' in line and '1/1' in line for line in shown))
+        self.assertTrue(any('السباكة' in line and 'Test course' in line and '1/1' in line for line in shown))
+        self.assertTrue(any('المقررات والامتحانات' in s.value for s in app.subheader))
+        self.assertFalse(any('لسه مفيش نتائج' in i.value for i in app.info))
+
+    def test_performance_page_without_attempts_shows_empty_state(self):
+        app = self.load()
+        app.radio[0].set_value('📈 متابعة الأداء').run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any('لسه مفيش نتائج' in i.value for i in app.info))
 
 
 if __name__ == "__main__":
