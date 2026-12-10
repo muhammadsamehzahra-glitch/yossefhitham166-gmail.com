@@ -52,22 +52,72 @@ class ExcerptTests(unittest.TestCase):
         self.assertEqual(cp.select_excerpts('سؤال', '  \n '), ([], False))
 
 
+EXCERPTS = [
+    (1, 'التصنيع هو تحويل المواد الخام إلى منتجات.'),
+    (2, 'السباكة تعتمد على صب المعدن المصهور في قالب.'),
+]
+
+
 class NormalizeAnswerTests(unittest.TestCase):
-    def test_pages_are_limited_to_those_sent(self):
-        result = cp.normalize_answer({'found': True, 'answer': ' نص ', 'pages': [2, 99, True, 'x']}, {1, 2})
-        self.assertEqual(result, {'found': True, 'answer': 'نص', 'pages': [2]})
+    def test_pages_come_from_the_excerpt_containing_the_quote(self):
+        result = cp.normalize_answer(
+            {'found': True, 'answer': ' نص ', 'quote': 'السباكة تعتمد على صب المعدن المصهور في قالب.',
+             'pages': [2, 99, True, 'x']}, EXCERPTS)
+        self.assertEqual(result, {'found': True, 'answer': 'نص',
+                                  'quote': 'السباكة تعتمد على صب المعدن المصهور في قالب.', 'pages': [2]})
+
+    def test_provider_page_numbers_are_ignored(self):
+        result = cp.normalize_answer(
+            {'found': True, 'answer': 'x', 'quote': 'التصنيع هو تحويل المواد الخام إلى منتجات.',
+             'pages': [2]}, EXCERPTS)
+        self.assertEqual(result['pages'], [1])
+
+    def test_quote_survives_diacritics_tatweel_and_spacing(self):
+        excerpts = [(1, 'المَـعَالَجَة   الحرارية تغير خواص المعدن.')]
+        result = cp.normalize_answer(
+            {'found': True, 'answer': 'x', 'quote': 'المعالجة الحرارية تغير خواص المعدن.'}, excerpts)
+        self.assertEqual(result['pages'], [1])
+
+    def test_text_without_page_numbers_is_still_grounded(self):
+        quote = 'جملة في نص بلا أرقام'
+        result = cp.normalize_answer({'found': True, 'answer': 'x', 'quote': quote}, [(None, quote)])
+        self.assertTrue(result['found'])
+        self.assertEqual(result['quote'], quote)
+        self.assertEqual(result['pages'], [])
+
+    def test_verbatim_one_word_or_short_fragment_is_rejected(self):
+        source = [(1, 'جملة في نص بلا أرقام.'), (2, 'Photosynthesis converts light.')]
+        for quote in ('جملة', 'جُمْلَة', 'جملة في', 'Photosynthesis', 'converts light'):
+            with self.subTest(quote=quote), self.assertRaises(cp.UngroundedAnswer):
+                cp.normalize_answer({'found': True, 'answer': 'x', 'quote': quote}, source)
+        for quote in ('جملة في نص بلا أرقام', 'Photosynthesis converts light.'):
+            with self.subTest(quote=quote):
+                result = cp.normalize_answer({'found': True, 'answer': 'x', 'quote': quote}, source)
+                self.assertTrue(result['found'])
+                self.assertEqual(result['quote'], quote)
 
     def test_not_found_has_no_pages(self):
-        self.assertEqual(cp.normalize_answer({'found': False, 'answer': 'x', 'pages': [1]}, {1}),
-                         {'found': False, 'answer': '', 'pages': []})
+        self.assertEqual(cp.normalize_answer({'found': False, 'answer': 'x', 'pages': [1]}, EXCERPTS),
+                         {'found': False, 'answer': '', 'quote': '', 'pages': []})
 
     def test_bad_shapes_raise(self):
-        for bad in (None, [], {}, {'found': 'yes', 'answer': 'x'}, {'found': True}, {'found': True, 'answer': '  '}):
-            with self.assertRaises(ValueError):
-                cp.normalize_answer(bad, {1})
+        for bad in (None, [], {}, {'found': 'yes', 'answer': 'x'}, {'found': True},
+                    {'found': True, 'answer': '  ', 'quote': 'x'},
+                    {'found': True, 'answer': 'x', 'quote': '  '},
+                    {'found': True, 'answer': 'x', 'quote': 3}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cp.normalize_answer(bad, EXCERPTS)
+
+    def test_fabricated_or_paraphrased_quote_is_rejected_as_ungrounded(self):
+        for quote in ('جملة ليست في المحاضرة', 'السباكة تعتمد على صب المعدن في قالب.'):
+            with self.subTest(quote=quote), self.assertRaises(cp.UngroundedAnswer):
+                cp.normalize_answer({'found': True, 'answer': 'x', 'quote': quote}, EXCERPTS)
 
     def test_missing_pages_list_is_tolerated(self):
-        self.assertEqual(cp.normalize_answer({'found': True, 'answer': 'a', 'pages': 'all'}, {1})['pages'], [])
+        result = cp.normalize_answer(
+            {'found': True, 'answer': 'a', 'quote': 'السباكة تعتمد على صب المعدن المصهور في قالب.',
+             'pages': 'all'}, EXCERPTS)
+        self.assertEqual(result['pages'], [2])
 
 
 class ExamCommandTests(unittest.TestCase):
@@ -86,7 +136,8 @@ class AnswerQuestionTests(unittest.TestCase):
         return reply, call
 
     def test_found_answer_has_file_and_pages(self):
-        reply, call = self.run_answer({'found': True, 'answer': 'جواب', 'pages': [2]})
+        reply, call = self.run_answer({'found': True, 'answer': 'جواب', 'pages': [2],
+                                       'quote': 'English lecture text 2'})
         self.assertEqual((reply['found'], reply['error'], reply['source_file'], reply['pages']), (True, False, 'lec.pdf', [2]))
         self.assertEqual(reply['content'], 'جواب')
         call.assert_called_once()
@@ -104,6 +155,12 @@ class AnswerQuestionTests(unittest.TestCase):
     def test_invalid_provider_shape_is_error(self):
         reply, _ = self.run_answer({'unexpected': 1})
         self.assertEqual((reply['content'], reply['error']), (cp.MSG_BAD_ANSWER, True))
+
+    def test_quote_missing_from_the_lecture_is_rejected(self):
+        reply, _ = self.run_answer({'found': True, 'answer': 'جواب', 'quote': 'جملة مخترعة'})
+        self.assertEqual((reply['content'], reply['error'], reply['found']), (cp.MSG_UNGROUNDED, True, False))
+        self.assertIsNone(reply['source_file'])
+        self.assertEqual(reply['quote'], '')
 
     def test_blank_lecture_does_not_call_provider(self):
         reply, call = self.run_answer({'found': True, 'answer': 'x'}, text='   ')
@@ -287,12 +344,15 @@ class SpreadNoticeTests(unittest.TestCase):
 
     def test_lexical_match_has_no_notice(self):
         text = lecture([(1, 'Photosynthesis converts light.'), (2, 'Rivers and lakes.')])
-        reply, _ = self.run_answer('photosynthesis', text, {'found': True, 'answer': 'x', 'pages': [1]})
+        reply, _ = self.run_answer('photosynthesis', text, {'found': True, 'answer': 'x', 'pages': [1],
+                                                            'quote': 'Photosynthesis converts light.'})
+        self.assertTrue(reply['found'])
         self.assertFalse(reply['spread'])
         self.assertIsNone(cp.message_notice({'role': cp.ASSISTANT_ROLE, **reply}))
 
     def test_flag_is_kept_for_found_not_found_and_provider_error(self):
-        found, _ = self.run_answer('ما هو التصنيع؟', pages_text(3), {'found': True, 'answer': 'x', 'pages': [1]})
+        found, _ = self.run_answer('ما هو التصنيع؟', pages_text(3),
+                                   {'found': True, 'answer': 'x', 'pages': [1], 'quote': 'English lecture text 1'})
         self.assertTrue(found['found'] and found['spread'])
         missing, _ = self.run_answer('ما هو التصنيع؟', pages_text(3), {'found': False})
         self.assertEqual(missing['content'], cp.MSG_NOT_FOUND)
@@ -317,10 +377,6 @@ class SpreadNoticeTests(unittest.TestCase):
         self.assertLessEqual(prompt.count('[Excerpt, page'), cp.MAX_PAGES)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class QuizSaveTests(unittest.TestCase):
     """حفظ نتيجة «امتحني» في quiz_attempts على قاعدة مؤقتة. المزود غير مستخدم أصلًا ولا شبكة."""
 
@@ -330,10 +386,10 @@ class QuizSaveTests(unittest.TestCase):
         self.db = Path(self.tmp.name) / 'test.db'
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript("""
-                CREATE TABLE courses(id TEXT PRIMARY KEY);
+                CREATE TABLE courses(id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT 'course');
                 CREATE TABLE course_files(file_id TEXT PRIMARY KEY, course_id TEXT REFERENCES courses(id),
                     original_name TEXT NOT NULL DEFAULT 'lec.pdf');
-                INSERT INTO courses VALUES ('course-1');
+                INSERT INTO courses (id) VALUES ('course-1');
                 INSERT INTO course_files (file_id, course_id) VALUES ('file-1', 'course-1');
             """)
         qg.ensure_quiz_table(self.connect)
@@ -436,3 +492,30 @@ class QuizSaveTests(unittest.TestCase):
         self.assertEqual((quiz['score'], quiz['answers']), (2, [0] * 5))
         self.assertTrue(cp.persist_quiz(quiz, self.connect, retry=True))
         self.assertEqual(len(self.rows()), 1)
+
+    def test_vanished_lecture_row_keeps_the_attempt_with_no_file(self):
+        quiz = self.quiz()
+        self.run_quiz(quiz)
+        with closing(self.connect()) as conn:
+            conn.execute("DELETE FROM course_files WHERE file_id='file-1'")
+            conn.commit()
+        self.assertTrue(cp.persist_quiz(quiz, self.connect, retry=True))
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(tuple(rows[0][1:4]), ('course-1', None, 'lec.pdf'))
+        performance = qg.load_performance(self.connect)
+        self.assertEqual([(a['course_id'], a['file_id'], a['file_name']) for a in performance],
+                         [('course-1', None, 'lec.pdf')])
+
+    def test_vanished_course_marks_the_attempt_unsavable(self):
+        quiz = cp.new_chat_quiz([dict(q) for q in QUESTIONS], 'file-1', 'course-gone', 'lec.pdf', False)
+        self.run_quiz(quiz)
+        self.assertFalse(cp.persist_quiz(quiz, self.connect, retry=True))
+        self.assertFalse(quiz['saved'])
+        self.assertTrue(quiz['unsavable'])
+        self.assertEqual(self.rows(), [])
+        self.assertTrue(cp.unsaved_finished_quiz(quiz))
+
+
+if __name__ == '__main__':
+    unittest.main()

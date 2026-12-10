@@ -11,6 +11,8 @@ import streamlit as st
 GEMINI_MODEL = "gemini-3.8-flash"
 KHABEER_MODEL = "gemini-4-argon"
 KHABEER_BASE_URL = "https://api.5abeer.ai/v1"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o-mini"
 CHUNK_CHARS = 60000
 MAX_TOTAL_CHARS = 600000
 REQUEST_TIMEOUT_MS = 120000
@@ -108,8 +110,11 @@ def load_analysis(get_db_connection, file_id):
 
 def get_gemini_api_key():
     provider = st.session_state.get("llm_provider", "Google Gemini")
-    session_key_name = "khabeer_session_key" if provider == "5abeer" else "gemini_session_key"
-    env_key_name = "KHABEER_API_KEY" if provider == "5abeer" else "GEMINI_API_KEY"
+    config = {
+        "5abeer": ("khabeer_session_key", "KHABEER_API_KEY"),
+        "OpenRouter": ("openrouter_session_key", "OPENROUTER_API_KEY"),
+    }
+    session_key_name, env_key_name = config.get(provider, ("gemini_session_key", "GEMINI_API_KEY"))
     session_key = st.session_state.get(session_key_name, "").strip()
     if session_key:
         return session_key
@@ -173,6 +178,26 @@ def create_khabeer_client(api_key):
                   timeout=REQUEST_TIMEOUT_MS / 1000, max_retries=0)
 
 
+def create_openrouter_client(api_key):
+    from openai import OpenAI
+    return OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL,
+                  timeout=REQUEST_TIMEOUT_MS / 1000, max_retries=0,
+                  default_headers={"X-Title": "StudyBuddy"})
+
+
+def get_provider_model():
+    provider = st.session_state.get("llm_provider", "Google Gemini")
+    if provider == "5abeer":
+        return KHABEER_MODEL
+    if provider == "OpenRouter":
+        return (st.session_state.get("openrouter_model") or "").strip() or OPENROUTER_DEFAULT_MODEL
+    return GEMINI_MODEL
+
+
+def _uses_openai_compatible_provider():
+    return st.session_state.get("llm_provider") in ("5abeer", "OpenRouter")
+
+
 def _clean_pages(pages):
     out = []
     for p in pages or []:
@@ -218,6 +243,12 @@ def _error_message(exc):
     code = getattr(exc, "code", None)
     status_code = getattr(exc, "status_code", None)
     code = code or status_code
+    if st.session_state.get("llm_provider") == "OpenRouter":
+        if code in (401, 403):
+            return "⚠️ OpenRouter رفض المفتاح أو صلاحية النموذج (401/403). تحقق من المفتاح ورصيد الحساب واسم النموذج."
+        if code == 429:
+            return "⚠️ OpenRouter تجاوز حد الاستخدام (429). تحقق من الرصيد وحدود الطلبات ثم أعد المحاولة."
+        return "⚠️ تعذّر الحصول على رد صالح من OpenRouter (" + type(exc).__name__ + ")."
     if st.session_state.get("llm_provider") == "5abeer":
         try:
             code = int(code) if code is not None else None
@@ -245,9 +276,9 @@ def _call_json(client, types_mod, prompt, label, max_attempts=MAX_ATTEMPTS):
     last_exc = None
     for _ in range(max_attempts):
         try:
-            if st.session_state.get("llm_provider", "Google Gemini") == "5abeer":
+            if _uses_openai_compatible_provider():
                 response = client.chat.completions.create(
-                    model=KHABEER_MODEL,
+                    model=get_provider_model(),
                     messages=[{"role": "user", "content": prompt}],
                     response_format={"type": "json_object"},
                     temperature=0.2,
@@ -359,17 +390,17 @@ def analyze_text(text, client=None, types_mod=None, chunk_cache=None, progress=N
     if client is None:
         api_key = get_gemini_api_key()
         if not api_key:
-            return None, "⚠️ مفتاح Gemini غير موجود. اضبط GEMINI_API_KEY أو ضعه في .streamlit/secrets.toml ثم أعد تشغيل التطبيق."
-        if st.session_state.get("llm_provider", "Google Gemini") == "5abeer":
+            return None, "⚠️ مفتاح المزود المحدد غير موجود. أدخله من «إعداد الـAPI» أعلى الصفحة أو اضبط متغير البيئة المناسب."
+        if _uses_openai_compatible_provider():
             try:
                 from openai import OpenAI
             except ImportError:
                 return None, "⚠️ حزمة openai غير مثبتة. نفّذ: pip install -U openai"
             try:
-                client = create_khabeer_client(api_key)
+                client = create_khabeer_client(api_key) if st.session_state.get("llm_provider") == "5abeer" else create_openrouter_client(api_key)
             except Exception as e:
-                logger.warning("5abeer client init failed: %s", type(e).__name__)
-                return None, "⚠️ تعذّر الاتصال بواجهة 5abeer. تحقق من إعداد المفتاح."
+                logger.warning("OpenAI-compatible client init failed: %s", type(e).__name__)
+                return None, "⚠️ تعذّر إنشاء عميل المزود المحدد. تحقق من المفتاح والإعدادات."
         else:
             try:
                 genai, types_mod = _load_sdk()
@@ -385,7 +416,7 @@ def analyze_text(text, client=None, types_mod=None, chunk_cache=None, progress=N
                 return None, "⚠️ تعذّر إنشاء عميل Gemini. تحقق من المفتاح."
 
     chunks = split_text_into_chunks(text)
-    model = KHABEER_MODEL if st.session_state.get("llm_provider") == "5abeer" else GEMINI_MODEL
+    model = get_provider_model()
     cache = chunk_cache if chunk_cache is not None else {}
     results = []
     for i, chunk in enumerate(chunks, 1):
@@ -418,7 +449,7 @@ def analyze_text(text, client=None, types_mod=None, chunk_cache=None, progress=N
         if not summary:
             summary = "\n\n".join(r["summary"] for r in results)
 
-    model = KHABEER_MODEL if st.session_state.get("llm_provider") == "5abeer" else GEMINI_MODEL
+    model = get_provider_model()
     return {"summary": summary, "topics": topics, "model": model, "chunks_count": len(chunks)}, None
 
 
@@ -448,8 +479,8 @@ def render_file_analysis(course_id, file_record, get_db_connection, get_course_f
         return
     file_id = file_record["file_id"]
 
-    provider_name = "5abeer" if st.session_state.get("llm_provider") == "5abeer" else "Google"
-    st.caption("\U0001F512 الضغط على «تحليل المحتوى» يرسل النص المستخرج من هذا الملف (وليس ملف PDF نفسه) إلى Gemini عبر " + provider_name + ".")
+    provider_name = st.session_state.get("llm_provider", "Google Gemini")
+    st.caption("\U0001F512 الضغط على «تحليل المحتوى» يرسل النص المستخرج من هذا الملف (وليس ملف PDF نفسه) إلى مزود الذكاء الاصطناعي المحدد: " + provider_name + ".")
 
     if st.button("\U0001F9E0 تحليل المحتوى", key="analyze_" + file_id):
         text, err = _read_extracted_text(course_id, file_record, get_course_files_dir, is_safe_path)

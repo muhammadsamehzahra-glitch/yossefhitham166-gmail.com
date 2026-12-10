@@ -1,31 +1,286 @@
 import streamlit as st
 from datetime import date, datetime
+import html
 import json
 import os
 import uuid
 import shutil
-import hashlib, gemini_analysis, quiz_generation
+import hashlib
+import gemini_analysis
+import quiz_generation
 import review_tools
 import chat_page
-from app_logic import exam_date_minimum
+import study_plan
+from app_logic import (
+    MISSING_FILE_MESSAGE,
+    STATUS_MISSING,
+    STATUS_PROCESSED,
+    exam_date_minimum,
+    isolate_bidi,
+    is_safe_path,
+    is_uuid,
+    missing_lecture_files,
+    parse_course_rows,
+)
 import sqlite3
 from pypdf import PdfReader
 from pypdf.errors import FileNotDecryptedError, PdfReadError, PdfStreamError
 
 # ---------- إعداد الصفحة ----------
 st.set_page_config(
-    page_title="Study Buddy Agent",
-    page_icon="📚",
+    page_title="Study Buddy",
+    page_icon="📒",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
-# ---------- دعم الاتجاه من اليمين لليسار ----------
+# واجهة دفتر داكنة مستوحاة من NotebookLM ومهيأة للمذاكرة بالعربية.
 st.markdown(
     """
     <style>
-    html, body, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {
+    html, body, [data-testid="stAppViewContainer"] {
         direction: rtl;
         text-align: right;
+    }
+    .stApp {
+        background: #0d0f10;
+        color: #f2f4f5;
+        font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+    }
+    .stApp, .stApp p, .stApp h1, .stApp h2, .stApp h3,
+    .stApp button, .stApp input, .stApp textarea, .stApp select,
+    .stApp label, .stApp [data-testid="stMarkdownContainer"] {
+        font-family: "Segoe UI", Tahoma, Arial, sans-serif !important;
+    }
+    header[data-testid="stHeader"], [data-testid="stToolbar"], #MainMenu, footer {
+        display: none;
+    }
+    [data-testid="stSidebar"] {
+        display: none;
+    }
+    [data-testid="stMain"] {
+        background: #0d0f10;
+    }
+    [data-testid="stMainBlockContainer"] {
+        background: transparent;
+        border: 0;
+        border-radius: 0;
+        padding: 0.4rem 1rem 1.4rem;
+        max-width: none;
+    }
+    h1, h2, h3, [data-testid="stHeading"] {
+        text-align: right;
+        color: #f2f4f5;
+        font-weight: 500;
+        letter-spacing: 0;
+    }
+    .st-key-app_topbar {
+        border-bottom: 1px solid #292c2e;
+        padding: 0.35rem 0 0.7rem;
+        margin-bottom: 1.15rem;
+    }
+    .st-key-app_topbar [data-testid="stHorizontalBlock"] {
+        direction: ltr;
+        align-items: center;
+    }
+    .app-brand {
+        display: flex;
+        align-items: center;
+        gap: 0.7rem;
+        min-height: 3.2rem;
+        direction: ltr;
+    }
+    .app-brand-mark {
+        display: inline-grid;
+        place-items: center;
+        width: 2.6rem;
+        height: 2.6rem;
+        border-radius: 0.9rem;
+        color: #63bce7;
+        background: #172832;
+        font-size: 1.55rem;
+        font-weight: 700;
+    }
+    .app-brand-title {
+        color: #f2f4f5;
+        font-size: 1.2rem;
+        font-weight: 650;
+        line-height: 1.25;
+    }
+    .app-brand-caption {
+        color: #92999d;
+        font-size: 0.78rem;
+        margin-top: 0.15rem;
+    }
+    .st-key-app_topbar .stButton > button,
+    .st-key-app_topbar [data-testid="stPopoverButton"] {
+        min-height: 2.7rem;
+        border: 1px solid #34383b;
+        border-radius: 999px;
+        background: #1b1e20;
+        color: #edf0f2;
+        white-space: nowrap;
+    }
+    .st-key-app_topbar [data-testid="stPopoverButton"]:hover {
+        background: #292d30;
+        border-color: #62b8e8;
+        color: #ffffff;
+    }
+    .st-key-notebook_workspace [data-testid="stHorizontalBlock"] {
+        direction: ltr;
+        align-items: stretch;
+        gap: 0.85rem;
+    }
+    .st-key-notebook_workspace > [data-testid="stLayoutWrapper"]
+    > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        direction: rtl;
+        background: #1d1f20;
+        border: 1px solid #282b2d;
+        border-radius: 2rem;
+        padding: 1rem 1.05rem;
+        min-height: calc(100vh - 10rem);
+    }
+    .st-key-notebook_workspace [data-testid="stMarkdown"] p,
+    .st-key-notebook_workspace label,
+    .st-key-notebook_workspace [data-testid="stCaptionContainer"] {
+        color: #b2b8bc;
+    }
+    .st-key-notebook_workspace .stButton > button,
+    .st-key-home_prompt_form .stFormSubmitButton > button {
+        min-height: 2.8rem;
+        border: 1px solid #34383b;
+        border-radius: 999px;
+        background: #17191a;
+        color: #f2f4f5;
+        transition: background-color 120ms ease, border-color 120ms ease;
+    }
+    .st-key-notebook_workspace .stButton > button:hover,
+    .st-key-home_prompt_form .stFormSubmitButton > button:hover {
+        background: #292d30;
+        border-color: #62b8e8;
+        color: #ffffff;
+    }
+    .stApp [data-testid="stTextInput"] input,
+    .st-key-app_topbar [data-testid="stSelectbox"] div[data-baseweb="select"] > div {
+        background: #17191a;
+        color: #f2f4f5;
+        border-color: #373b3e;
+        border-radius: 1rem;
+    }
+    .stApp [data-testid="stTextInput"] input::placeholder {
+        color: #92999d;
+        opacity: 1;
+    }
+    .st-key-app_topbar [data-testid="stPopoverBody"],
+    [data-testid="stPopoverBody"] {
+        background: #1d1f20;
+        border: 1px solid #34383b;
+        border-radius: 1.25rem;
+        color: #e8edef;
+    }
+    [data-testid="stPopoverBody"] label,
+    [data-testid="stPopoverBody"] [data-testid="stMarkdownContainer"] {
+        color: #e8edef;
+    }
+    [data-testid="stChatMessage"] {
+        background: #17191a;
+        border: 1px solid #34383b;
+        border-radius: 1.25rem;
+    }
+    [data-testid="stAlert"] {
+        background: #202528;
+        color: #e8edef;
+        border: 1px solid #3b4549;
+        border-radius: 1rem;
+    }
+    [data-testid="stAlertContainer"] {
+        background: #202528;
+        color: #e8edef;
+    }
+    .welcome-mark {
+        margin-top: 5vh;
+        font-size: 2.5rem;
+        line-height: 1;
+    }
+    .welcome-title {
+        margin: 1.3rem 0 0.8rem;
+        color: #f3f4f5;
+        font-size: clamp(2rem, 3.1vw, 3rem);
+        font-weight: 400;
+        letter-spacing: -0.035em;
+        line-height: 1.25;
+    }
+    .welcome-copy {
+        max-width: 52rem;
+        color: #d5d8da;
+        font-size: 1.08rem;
+        line-height: 1.8;
+    }
+    .welcome-question {
+        margin-top: 1.45rem;
+        color: #f0f2f3;
+        font-size: 1.05rem;
+        font-weight: 600;
+    }
+    .studio-tip {
+        background: #2a2f3d;
+        border: 1px solid #353d51;
+        border-radius: 1.35rem;
+        color: #f1f3f4;
+        line-height: 1.55;
+        padding: 1rem 1.1rem;
+        margin: 0.4rem 0 0.9rem;
+    }
+    .source-empty {
+        color: #92999d;
+        padding: 20vh 0.2rem 0;
+        text-align: center;
+        line-height: 1.8;
+    }
+    .source-empty-icon {
+        color: #9ca4a8;
+        font-size: 2.35rem;
+        line-height: 1.2;
+    }
+    .studio-empty {
+        color: #92999d;
+        margin-top: 19vh;
+        text-align: center;
+        line-height: 1.8;
+    }
+    .st-key-home_prompt_composer {
+        background: #1c1f20;
+        border: 1px solid #2a2e30;
+        border-radius: 2.4rem;
+        padding: 0.65rem 0.85rem 0.1rem;
+        margin-top: 25vh;
+    }
+    .st-key-home_prompt_composer [data-testid="stTextInput"] input {
+        background: transparent;
+        border: 0;
+        color: #f2f4f5;
+    }
+    .st-key-home_prompt_composer .stFormSubmitButton > button {
+        min-width: 3rem;
+        min-height: 3rem;
+        padding: 0;
+        background: #292d30;
+    }
+    @media (max-width: 900px) {
+        .st-key-notebook_workspace [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap;
+        }
+        .st-key-notebook_workspace > [data-testid="stLayoutWrapper"]
+        > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+            min-width: 100%;
+            min-height: auto;
+        }
+        .welcome-mark { margin-top: 1rem; }
+        .source-empty, .studio-empty { padding-top: 1.5rem; margin-top: 0; }
+        .st-key-home_prompt_composer { margin-top: 2rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { transition-duration: 0.01ms !important; }
     }
     </style>
     """,
@@ -58,6 +313,124 @@ def queue_notice(kind, message):
 def render_notices():
     for kind, message in st.session_state.pop("app_notices", []):
         getattr(st, kind)(message)
+
+
+def navigate_to(page, session_values=None):
+    """Sidebar navigation from a button callback; widget state must change before the radio renders."""
+    for key, value in (session_values or {}).items():
+        st.session_state[key] = value
+    st.session_state['nav_page'] = page
+
+
+def submit_home_prompt():
+    """Route the home composer through the normal, source-grounded chat page."""
+    prompt = st.session_state.get("home_prompt", "").strip()
+    if not prompt:
+        return
+    if not st.session_state.get("home_has_ready_source", False):
+        queue_notice(
+            "info",
+            "أضف مقررًا وارفع محاضرة فيها نص مستخرج قبل ما تبدأ الشات.",
+        )
+        st.session_state["nav_page"] = PAGES[1]
+        return
+    # chat_page sends home_chat_prompt as soon as a lecture is on screen.
+    # Hold the text aside until the student confirms that exact lecture.
+    st.session_state.pop("home_chat_prompt", None)
+    st.session_state["home_chat_pending"] = prompt
+    st.session_state["nav_page"] = PAGES[6]
+
+
+def confirm_pending_home_question():
+    """Arm one send of the pending home question to the lecture currently shown."""
+    pending = str(st.session_state.get("home_chat_pending") or "").strip()
+    course_id = st.session_state.get("chat_course")
+    file_key = "chat_file_" + str(course_id) if course_id else ""
+    file_id = st.session_state.get(file_key) if file_key else None
+    if not pending or not course_id or not file_id:
+        return
+    # Pin the selection the student is looking at before the chat page reads it.
+    st.session_state["chat_course"] = course_id
+    st.session_state[file_key] = file_id
+    st.session_state["home_chat_prompt"] = pending
+    st.session_state.pop("home_chat_pending", None)
+
+
+def cancel_pending_home_question():
+    """Drop the pending home question so a later selection cannot send it."""
+    st.session_state.pop("home_chat_pending", None)
+    st.session_state.pop("home_chat_prompt", None)
+
+
+def selected_chat_target():
+    """Return the lecture currently shown, or None when no ready lecture is selected."""
+    course_id = st.session_state.get("chat_course")
+    courses = st.session_state.get("courses") or []
+    course = next((item for item in courses if item.get("id") == course_id), None)
+    if course is None:
+        return None
+    file_id = st.session_state.get("chat_file_" + str(course_id))
+    if not file_id:
+        return None
+    files, bad = load_course_files_metadata(course_id)
+    if bad or not files:
+        return None
+    record = next(
+        (
+            item for item in files
+            if item.get("file_id") == file_id and item.get("status") == STATUS_PROCESSED
+        ),
+        None,
+    )
+    if record is None:
+        return None
+    return course_id, file_id, str(course.get("name") or ""), str(record.get("original_name") or "")
+
+
+def render_pending_home_question():
+    """Ask the student to confirm the visible lecture before the home question is sent."""
+    pending = str(st.session_state.get("home_chat_pending") or "").strip()
+    if not pending:
+        return
+    st.info(
+        "سؤالك من الصفحة الرئيسية لم يُرسل بعد. راجع المقرر والمحاضرة المختارين أعلاه، "
+        "ثم أكّد الإرسال إلى هذه المحاضرة فقط."
+    )
+    st.text(pending)
+    target = selected_chat_target()
+    if target is None:
+        st.caption("اختر مقررًا فيه محاضرة بنص مستخرج. تغيير الاختيار لا يُرسل السؤال.")
+        st.button("إلغاء السؤال", key="home_chat_cancel", on_click=cancel_pending_home_question)
+        return
+    _course_id, _file_id, course_name, lecture_name = target
+    st.caption("سيُرسل إلى: " + isolate_bidi(course_name + " — " + lecture_name))
+    confirm_col, cancel_col = st.columns(2)
+    with confirm_col:
+        st.button(
+            "إرسال إلى هذه المحاضرة",
+            key="home_chat_confirm",
+            on_click=confirm_pending_home_question,
+        )
+    with cancel_col:
+        st.button("إلغاء السؤال", key="home_chat_cancel", on_click=cancel_pending_home_question)
+
+
+def open_chat_page():
+    chat_page.show_chat_page(
+        st.session_state.courses,
+        load_course_files_metadata,
+        get_course_files_dir,
+        is_safe_path,
+        get_db_connection,
+        gemini_analysis.load_analysis,
+    )
+    # The chat page consumes home_chat_prompt only after a ready lecture is shown.
+    # If the key is still set, that send did not happen; disarm it so a later
+    # course or lecture change cannot fire the old question.
+    unsent = st.session_state.pop("home_chat_prompt", None)
+    if unsent and str(unsent).strip() and not str(st.session_state.get("home_chat_pending") or "").strip():
+        st.session_state["home_chat_pending"] = str(unsent).strip()
+    render_pending_home_question()
 
 
 def initialize_database():
@@ -101,47 +474,30 @@ def initialize_database():
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_course_files_file_hash ON course_files(file_hash)')
 
         conn.commit()
-        conn.close()
     finally:
         conn.close()
 
 
 # ---------- دوال إدارة المقررات ----------
 def load_courses():
-    """تحميل المقررات من قاعدة البيانات"""
+    """Load courses. A single unreadable row is skipped and reported, never hiding the rest."""
     conn = None
     try:
         conn = get_db_connection()
-        cursor = conn.cursor()
-
-        cursor.execute('''
+        rows = conn.execute('''
             SELECT id, name, exam_date, created_at, updated_at
             FROM courses
             ORDER BY exam_date
-        ''')
-
-        rows = cursor.fetchall()
-        conn.close()
-
-        courses = []
-        for row in rows:
-            course = {
-                'id': row['id'],
-                'name': row['name'],
-                'exam_date': datetime.strptime(row['exam_date'], '%Y-%m-%d').date(),
-                'created_at': row['created_at'],
-                'updated_at': row['updated_at']
-            }
-            courses.append(course)
-
-        return courses, False
-
-    except (sqlite3.Error, ValueError) as e:
+        ''').fetchall()
+    except sqlite3.Error as e:
         st.error(f"⚠️ خطأ في قراءة المقررات من قاعدة البيانات: {str(e)}")
-        return [], True
+        return [], True, []
     finally:
         if conn is not None:
             conn.close()
+
+    courses, corrupt = parse_course_rows(rows)
+    return courses, False, corrupt
 
 
 def save_course(course):
@@ -188,9 +544,7 @@ def save_course(course):
 
 def delete_course(course_id):
     """حذف مقرر من قاعدة البيانات"""
-    try:
-        uuid.UUID(course_id)
-    except (ValueError, AttributeError, TypeError):
+    if not is_uuid(course_id):
         st.error("معرف المقرر غير صالح.")
         return False
     conn = None
@@ -241,44 +595,44 @@ def load_course_files_metadata(course_id):
     conn = None
     try:
         conn = get_db_connection()
-        cursor = conn.cursor()
-
-        cursor.execute('''
+        rows = conn.execute('''
             SELECT file_id, original_name, stored_name, text_file, file_hash,
                    file_size, upload_date, status, total_pages, empty_pages, message
             FROM course_files
             WHERE course_id = ?
             ORDER BY upload_date
-        ''', (course_id,))
-
-        rows = cursor.fetchall()
-        conn.close()
-
-        files = []
-        for row in rows:
-            file_record = {
-                'file_id': row['file_id'],
-                'original_name': row['original_name'],
-                'stored_name': row['stored_name'],
-                'text_file': row['text_file'],
-                'file_hash': row['file_hash'],
-                'file_size': row['file_size'],
-                'upload_date': row['upload_date'],
-                'status': row['status'],
-                'total_pages': row['total_pages'],
-                'empty_pages': json.loads(row['empty_pages']) if row['empty_pages'] else [],
-                'message': row['message'] or ''
-            }
-            files.append(file_record)
-
-        return files, False
-
-    except (sqlite3.Error, ValueError, TypeError) as e:
+        ''', (course_id,)).fetchall()
+    except sqlite3.Error as e:
         st.error(f"⚠️ خطأ في قراءة ملفات المقرر: {str(e)}")
         return None, True
     finally:
         if conn is not None:
             conn.close()
+
+    files = []
+    for row in rows:
+        empty_pages = []
+        if row['empty_pages']:
+            try:
+                parsed = json.loads(row['empty_pages'])
+            except (ValueError, TypeError):
+                parsed = []
+            if isinstance(parsed, list):
+                empty_pages = [p for p in parsed if type(p) is int and p > 0]
+        files.append({
+            'file_id': row['file_id'],
+            'original_name': row['original_name'],
+            'stored_name': row['stored_name'],
+            'text_file': row['text_file'],
+            'file_hash': row['file_hash'],
+            'file_size': row['file_size'],
+            'upload_date': row['upload_date'],
+            'status': row['status'],
+            'total_pages': row['total_pages'],
+            'empty_pages': empty_pages,
+            'message': row['message'] or '',
+        })
+    return files, False
 
 
 def save_course_file_metadata(course_id, file_record):
@@ -436,6 +790,12 @@ def extract_text_from_pdf(pdf_path):
 
 def process_uploaded_pdf(uploaded_file, course_id):
     """معالجة ملف PDF مرفوع"""
+    if not is_uuid(course_id):
+        return {
+            'success': False,
+            'message': "⚠️ معرف المقرر غير صالح.",
+        }
+
     # التحقق من حالة files.json أولاً
     existing_files, is_corrupted = load_course_files_metadata(course_id)
     if is_corrupted:
@@ -462,9 +822,21 @@ def process_uploaded_pdf(uploaded_file, course_id):
         # إنشاء اسم تخزين فريد وآمن
         file_id = str(uuid.uuid4())
         safe_filename = f"{file_id}.pdf"
+        text_filename = f"{file_id}_text.txt"
         course_dir = get_course_files_dir(course_id)
-        os.makedirs(course_dir, exist_ok=True)
         pdf_path = os.path.join(course_dir, safe_filename)
+        text_path = os.path.join(course_dir, text_filename)
+        if not is_safe_path(COURSE_FILES_DIR, course_dir):
+            return {
+                'success': False,
+                'message': "⚠️ مسار مجلد المقرر غير آمن.",
+            }
+        if not is_safe_path(course_dir, pdf_path) or not is_safe_path(course_dir, text_path):
+            return {
+                'success': False,
+                'message': "⚠️ مسار الملف غير آمن.",
+            }
+        os.makedirs(course_dir, exist_ok=True)
 
         # حفظ الملف
         with open(pdf_path, 'xb') as f:
@@ -475,8 +847,6 @@ def process_uploaded_pdf(uploaded_file, course_id):
         extraction_result = extract_text_from_pdf(pdf_path)
 
         # حفظ النص المستخرج
-        text_filename = f"{file_id}_text.txt"
-        text_path = os.path.join(course_dir, text_filename)
         with open(text_path, 'x', encoding='utf-8') as f:
             created_paths.append(text_path)
             f.write(extraction_result.get('text', ''))
@@ -529,34 +899,11 @@ def process_uploaded_pdf(uploaded_file, course_id):
         }
 
 
-def is_safe_path(basedir, path):
-    """التحقق من أن المسار آمن ويقع داخل المجلد الأساسي"""
-    # تحويل المسارات إلى مسارات مطلقة وحقيقية
-    real_basedir = os.path.realpath(basedir)
-    real_path = os.path.realpath(path)
-
-    # التحقق من أن المسار يبدأ بالمجلد الأساسي
-    # استخدام os.path.commonpath للتأكد من عدم وجود path traversal
-    try:
-        common = os.path.commonpath([real_basedir, real_path])
-        return common == real_basedir
-    except ValueError:
-        # مسارات على أقراص مختلفة في Windows
-        return False
-
-
 def delete_course_file(course_id, file_id):
     """حذف ملف PDF بشكل آمن وقابل للاسترجاع"""
-    # التحقق من صحة course_id (يجب أن يكون UUID صالح)
-    try:
-        uuid.UUID(course_id)
-    except (ValueError, AttributeError):
+    if not is_uuid(course_id):
         return False, "⚠️ معرف المقرر غير صالح"
-
-    # التحقق من صحة file_id
-    try:
-        uuid.UUID(file_id)
-    except (ValueError, AttributeError):
+    if not is_uuid(file_id):
         return False, "⚠️ معرف الملف غير صالح"
 
     temp_pdf_path = None
@@ -687,18 +1034,31 @@ def delete_course_file(course_id, file_id):
             return False, f"⚠️ خطأ في حذف الملف: {str(e)}"
 
 
-def count_course_files(course_id):
-    """عد عدد ملفات المقرر"""
-    files, is_corrupted = load_course_files_metadata(course_id)
-    if is_corrupted:
-        return -1  # إشارة لخطأ
-    return len(files)
+def reconcile_course_files():
+    """Mark rows whose extracted text vanished from disk; returns how many were repaired.
 
-
-def has_corrupted_metadata(course_id):
-    """التحقق من وجود خطأ في قراءة metadata"""
-    _, is_corrupted = load_course_files_metadata(course_id)
-    return is_corrupted
+    The extracted text is the only artifact every feature reads, so a row that lost it must
+    not keep claiming «Processed Successfully».
+    """
+    conn = None
+    missing = []
+    try:
+        conn = get_db_connection()
+        rows = conn.execute("SELECT file_id, course_id, text_file, status FROM course_files").fetchall()
+        missing = missing_lecture_files(rows, COURSE_FILES_DIR)
+        if missing:
+            conn.executemany(
+                "UPDATE course_files SET status = ?, message = ? WHERE file_id = ?",
+                [(STATUS_MISSING, MISSING_FILE_MESSAGE, file_id) for file_id in missing],
+            )
+            conn.commit()
+    except sqlite3.Error as e:
+        gemini_analysis.logger.warning("Course file reconciliation failed: %s", type(e).__name__)
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
+    return len(missing)
 
 
 # ---------- تهيئة حالة التطبيق ----------
@@ -709,13 +1069,19 @@ def initialize_storage(db_path):
     gemini_analysis.ensure_analysis_table(get_db_connection)
     quiz_generation.ensure_quiz_table(get_db_connection)
     review_tools.ensure_review_tables(get_db_connection)
-    return db_path
+    # Cached per process, so the notice is queued outside for every session that opens.
+    return reconcile_course_files()
 
 
-initialize_storage(DB_PATH)
+missing_lectures = initialize_storage(DB_PATH)
+if missing_lectures:
+    queue_notice(
+        "warning",
+        f"ℹ️ {missing_lectures} محاضرة فقدت ملف نصها، فحُدّثت حالتها إلى «الملف مفقود». احذف سجلها وأعد رفعها.",
+    )
 
-st.session_state.courses, file_corrupted = load_courses()
-st.session_state.file_corrupted = file_corrupted
+st.session_state.courses, database_failed, st.session_state.corrupt_courses = load_courses()
+st.session_state.file_corrupted = database_failed
 
 if "courses_loaded" not in st.session_state:
     st.session_state.courses_loaded = True
@@ -732,34 +1098,156 @@ PAGES = [
 
 
 def show_home():
-    st.title("📚 Study Buddy Agent")
-    st.subheader("مساعدك الذكي الشخصي للاستعداد للامتحانات")
-    st.write(
-        "التطبيق هيساعدك تقرأ محاضراتك، تعرف نقاط ضعفك، "
-        "وتذاكر بخطة بتتعدل حسب مستواك وموعد الامتحان."
-    )
-    st.info("المتاح حاليًا: المقررات وملفات PDF، تحليل المحتوى، الاختبارات، بطاقات المراجعة والتمارين مع حفظ التقدم.")
-    st.markdown(
-        """
-        **الوظائف الحالية:**
-        - ✅ إضافة المقررات ومواعيد الامتحانات
-        - ✅ تعديل المقررات (الاسم وموعد الامتحان)
-        - ✅ حذف المقررات
-        - ✅ حفظ دائم للمقررات (SQLite)
-        - ✅ معرفات ثابتة لكل مقرر
-        - ✅ رفع ملفات PDF للمقررات
-        - ✅ استخراج النص من ملفات PDF
-        - ✅ كشف التكرار والملفات المشفرة والتالفة
-        - ✅ تحليل المحاضرات واستخراج الموضوعات عبر Google Gemini أو 5abeer
-        - ✅ إنشاء اختبار تشخيصي وحفظ النتائج في SQLite
-        - ✅ عرض مستوى الأداء والموضوعات التي تحتاج مراجعة
-        - ✅ بطاقات استرجاع من المحاضرات وتمارين بتصحيح فوري وحفظ التقدم
+    render_notices()
+    with st.container(key="notebook_workspace"):
+        sources_col, welcome_col, studio_col = st.columns(
+            [1.08, 1.95, 1.08], gap="small"
+        )
 
-        **اللي لسه محتاج تطوير:**
-        - خطة مذاكرة تتكيف مع الوقت ونتائج الاختبارات
-        - OCR للملفات المصورة بعد الاتفاق عليه
-        """
-    )
+        with sources_col:
+            st.markdown("### المصادر")
+            add_col, chat_col = st.columns(2, gap="small")
+            with add_col:
+                st.button(
+                    "＋ إضافة مقرر",
+                    key="home_add_course",
+                    use_container_width=True,
+                    on_click=navigate_to,
+                    args=(PAGES[1],),
+                )
+            with chat_col:
+                st.button(
+                    "＋ فتح الشات",
+                    key="home_open_chat",
+                    use_container_width=True,
+                    on_click=navigate_to,
+                    args=(PAGES[6],),
+                )
+
+            source_search = st.text_input(
+                "ابحث في المقررات",
+                placeholder="ابحث في ملفاتك أو أضف محاضرة",
+                key="home_source_search",
+                label_visibility="collapsed",
+            ).strip().casefold()
+            courses = st.session_state.get("courses") or []
+            has_ready_source = False
+            shown_courses = 0
+            for course in courses:
+                course_name = str(course.get("name", ""))
+                files, bad = load_course_files_metadata(course["id"])
+                if not bad and files is not None:
+                    has_ready_source = has_ready_source or any(
+                        item.get("status") == STATUS_PROCESSED for item in files
+                    )
+                if source_search and source_search not in course_name.casefold():
+                    continue
+                if bad or files is None:
+                    count = "تعذرت القراءة"
+                    files = []
+                else:
+                    count = f"{len(files)} ملف"
+                shown_courses += 1
+                st.markdown(
+                    '<div class="nb-source">'
+                    f'<bdi>{html.escape(course_name)}</bdi>'
+                    f'<span>{html.escape(count)}</span>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+            if not courses:
+                st.markdown(
+                    '<div class="source-empty">'
+                    '<div class="source-empty-icon">▤</div>'
+                    "<b>هتلاقي محاضراتك هنا</b><br>"
+                    "أضف مقررًا وارفع ملفات محاضراتك، وبعدها اسأل عنها أو جهّز أدوات المراجعة."
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+            elif shown_courses == 0:
+                st.info("مفيش مقرر بالاسم ده. جرّب كلمة تانية.")
+            elif shown_courses and not has_ready_source:
+                st.caption("ارفع ملف محاضرة من صفحة المقررات عشان تبدأ الشات والمراجعة.")
+
+        with welcome_col:
+            st.markdown(
+                '<div class="welcome-mark">👋</div>'
+                '<h1 class="welcome-title">أهلًا، نبدأ دفتر مذاكرتك؟</h1>'
+                '<p class="welcome-copy">مساحة جديدة لفهم محاضراتك وتنظيم مذاكرتك. '
+                "أضف ملفاتك وسأساعدك على تلخيصها، والإجابة عن أسئلتك، والاستعداد للاختبار."
+                "</p>"
+                '<p class="welcome-question">تحب تبدأ بإيه؟</p>',
+                unsafe_allow_html=True,
+            )
+            start_cols = st.columns(3, gap="small")
+            suggestions = (
+                (start_cols[0], "ابدأ بمحاضرة جديدة", PAGES[1], "home_start_lecture"),
+                (start_cols[1], "اسأل عن محاضرة", PAGES[6], "home_start_chat"),
+                (start_cols[2], "ابدأ المراجعة", PAGES[3], "home_start_review"),
+            )
+            for column, label, page, key in suggestions:
+                with column:
+                    st.button(
+                        f"{label}  ↗",
+                        key=key,
+                        use_container_width=True,
+                        on_click=navigate_to,
+                        args=(page,),
+                    )
+
+            st.session_state["home_has_ready_source"] = has_ready_source
+            with st.container(key="home_prompt_composer"):
+                with st.form("home_prompt_form", clear_on_submit=True, border=False):
+                    prompt_col, submit_col = st.columns([6, 0.7], gap="small")
+                    with prompt_col:
+                        st.text_input(
+                            "سؤالك",
+                            placeholder="اسأل عن محاضرة أو اكتب «امتحني»",
+                            key="home_prompt",
+                            label_visibility="collapsed",
+                        )
+                    with submit_col:
+                        st.form_submit_button(
+                            "↑",
+                            use_container_width=True,
+                            on_click=submit_home_prompt,
+                        )
+            st.caption("إجابات StudyBuddy تعتمد على نص المحاضرات؛ راجع المصدر دائمًا.")
+
+        with studio_col:
+            st.markdown("### استوديو المذاكرة")
+            st.markdown(
+                '<div class="studio-tip">✦ مراجعة أذكى<br>'
+                "جهّز بطاقاتك، ثم راجع العناصر التي تحتاج تثبيتًا."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+            first_tools = st.columns(2, gap="small")
+            tools = (
+                (first_tools[0], "ملخص المحاضرة", PAGES[1], "home_summary"),
+                (first_tools[1], "بطاقات المراجعة", PAGES[3], "home_flashcards"),
+                (first_tools[0], "اختبار تدريبي", PAGES[2], "home_practice_quiz"),
+                (first_tools[1], "اسأل عن محاضرتك", PAGES[6], "home_ask"),
+                (first_tools[0], "متابعة الأداء", PAGES[5], "home_performance"),
+                (first_tools[1], "خطة المذاكرة", PAGES[4], "home_study_plan"),
+            )
+            for column, label, page, key in tools:
+                with column:
+                    st.button(
+                        label,
+                        key=key,
+                        use_container_width=True,
+                        on_click=navigate_to,
+                        args=(page,),
+                    )
+            st.markdown(
+                '<div class="studio-empty">✧<br>'
+                "<b>نواتج المذاكرة هتظهر هنا</b><br>"
+                "أضف محاضرة، ثم أنشئ ملخصًا أو بطاقات واختبر فهمك."
+                "</div>",
+                unsafe_allow_html=True,
+            )
 
 
 def show_courses():
@@ -769,6 +1257,19 @@ def show_courses():
     if st.session_state.get('file_corrupted', False):
         st.error("⚠️ لا يمكن إضافة أو حذف مقررات بسبب وجود خطأ في قاعدة البيانات.")
         return
+
+    corrupt_courses = st.session_state.get('corrupt_courses') or []
+    if corrupt_courses:
+        with st.expander(f"⚠️ {len(corrupt_courses)} مقرر ببيانات تالفة"):
+            st.caption("الصفوف دي مخفية من القائمة لأن تاريخ امتحانها غير مقروء. حذف السجل يحذف نتائجه من قاعدة البيانات، وملفاته على القرص تبقى مكانها.")
+            for row in corrupt_courses:
+                confirmed = st.checkbox("تأكيد حذف السجل التالف", key=f"confirm_corrupt_{row['id']}")
+                if st.button(f"🗑️ حذف «{row['name']}»", key=f"delete_corrupt_{row['id']}", disabled=not confirmed):
+                    if delete_course(row['id']):
+                        st.session_state.corrupt_courses = [c for c in corrupt_courses if c['id'] != row['id']]
+                        st.session_state.courses = [c for c in st.session_state.courses if c['id'] != row['id']]
+                        queue_notice("success", f"✅ تم حذف السجل التالف: {row['name']}")
+                        st.rerun()
 
     st.write("أضف المادة وموعد امتحانها.")
 
@@ -953,20 +1454,39 @@ def show_courses():
                                             'No Extractable Text': '⚠️',
                                             'Encrypted': '🔒',
                                             'Corrupted': '💔',
-                                            'Processing Failed': '❌'
+                                            'Processing Failed': '❌',
+                                            STATUS_MISSING: '🗂️',
                                         }.get(file_record['status'], '📄')
 
-                                        st.write(f"{status_icon} **{file_record['original_name']}**")
-                                        st.caption(
-                                            f"الصفحات: {file_record['total_pages']} | "
-                                            f"الحالة: {file_record['status']}"
+                                        shown_name = html.escape(file_record['original_name'])
+                                        st.markdown(
+                                            f"{status_icon} <bdi>{shown_name}</bdi>",
+                                            unsafe_allow_html=True,
                                         )
+                                        status_ar = {
+                                            'Processed Successfully': 'اتعالجت',
+                                            'No Extractable Text': 'محتاجة OCR',
+                                            'Encrypted': 'مشفرة',
+                                            'Corrupted': 'تالفة',
+                                            'Processing Failed': 'فشل المعالجة',
+                                            STATUS_MISSING: 'الملف مفقود',
+                                        }.get(file_record['status'], file_record['status'])
+                                        st.caption(
+                                            f"الصفحات: {file_record['total_pages']} | الحالة: {status_ar}"
+                                        )
+
+                                        if file_record['empty_pages']:
+                                            shown_pages = "، ".join(str(p) for p in file_record['empty_pages'][:20])
+                                            more = "…" if len(file_record['empty_pages']) > 20 else ""
+                                            st.caption(
+                                                f"صفحات بلا نص مستخرج، وخارج الشات والاختبار والبطاقات: {shown_pages}{more}"
+                                            )
 
                                         if file_record.get('message'):
                                             st.caption(f"⚠️ {file_record['message']}")
 
                                     with col_b:
-                                        confirm_delete = st.checkbox("تأكيد حذف PDF ونصه وتحليله وبطاقات مراجعته؛ نتائج الاختبار التشخيصي ستبقى", key=f"confirm_file_{file_record['file_id']}")
+                                        confirm_delete = st.checkbox("تأكيد حذف PDF ونصه وتحليله وبطاقات مراجعته (نتائج الاختبار تبقى)", key=f"confirm_file_{file_record['file_id']}")
                                         if st.button("حذف الملف", key=f"del_file_{file_record['file_id']}", disabled=not confirm_delete):
                                             success, message = delete_course_file(c['id'], file_record['file_id'])
                                             if success:
@@ -974,14 +1494,24 @@ def show_courses():
                                                 st.rerun()
                                             else:
                                                 st.error(message)
+                                        if file_record['status'] == STATUS_PROCESSED:
+                                            st.button(
+                                                "🧰 جهّز بطاقاته",
+                                                key=f"prepare_cards_{file_record['file_id']}",
+                                                help="ينقلك لأدوات المراجعة مع اختيار هذا الملف.",
+                                                on_click=navigate_to,
+                                                args=(PAGES[3], {'review_course': c['id'], f'review_file_{c["id"]}': file_record['file_id']}),
+                                            )
 
                                     # معاينة النص
-                                    if file_record['status'] == 'Processed Successfully':
-                                        text_path = os.path.join(
-                                            get_course_files_dir(c['id']),
-                                            file_record['text_file']
-                                        )
-                                        if os.path.exists(text_path):
+                                    if file_record['status'] == STATUS_PROCESSED:
+                                        course_dir = get_course_files_dir(c['id'])
+                                        text_path = os.path.join(course_dir, file_record['text_file'])
+                                        if not is_safe_path(course_dir, text_path):
+                                            st.warning("⚠️ مسار النص المستخرج غير آمن؛ لم تُعرض المعاينة.")
+                                        elif not os.path.exists(text_path):
+                                            st.warning("⚠️ ملف النص المستخرج غير موجود؛ أعد رفع المحاضرة.")
+                                        else:
                                             with st.expander("👁️ معاينة النص المستخرج"):
                                                 try:
                                                     with open(text_path, 'r', encoding='utf-8') as f:
@@ -990,7 +1520,7 @@ def show_courses():
                                                         if len(text_content) > 1000:
                                                             preview += "\n\n... (تم عرض أول 1000 حرف)"
                                                         st.text(preview)
-                                                except Exception as e:
+                                                except OSError as e:
                                                     st.error(f"خطأ في قراءة النص: {str(e)}")
 
                                     gemini_analysis.render_file_analysis(c['id'], file_record, get_db_connection, get_course_files_dir, is_safe_path)
@@ -1004,41 +1534,104 @@ def show_courses():
         st.write("لا توجد مواد مضافة بعد.")
 
 
-def show_coming_soon(title, phase):
-    st.header(title)
-    st.info(f"الصفحة دي لسه غير متاحة. هتتنفذ في {phase}.")
-
-
 # ---------- التنقل ----------
-st.sidebar.title("📚 Study Buddy")
-
-
 def remember_provider_key(widget_key, stored_key):
     st.session_state[stored_key] = st.session_state[widget_key]
 
 
-with st.sidebar.expander("🔐 إعداد مفتاح Gemini", expanded=False):
+def render_app_header():
     st.session_state.setdefault("llm_provider", "5abeer")
-    st.selectbox("مزود النموذج", ["Google Gemini", "5abeer"], key="llm_provider")
-    provider = st.session_state.get("llm_provider", "Google Gemini")
-    if provider == "5abeer":
-        st.caption("5abeer API متوافق مع OpenAI. المفتاح يظل في جلسة التطبيق فقط.")
-        st.session_state.setdefault("_khabeer_session_key", st.session_state.get("khabeer_session_key", ""))
-        st.text_input("مفتاح 5abeer API", type="password", key="_khabeer_session_key",
-                      on_change=remember_provider_key, args=("_khabeer_session_key", "khabeer_session_key"))
-        st.caption("النموذج: gemini-4-argon")
-    else:
-        st.caption("الصق مفتاح Google AI Studio هنا. المفتاح يظل في جلسة التطبيق فقط.")
-        st.session_state.setdefault("_gemini_session_key", st.session_state.get("gemini_session_key", ""))
-        st.text_input(
-            "مفتاح Gemini API",
-            type="password",
-            key="_gemini_session_key",
-            on_change=remember_provider_key,
-            args=("_gemini_session_key", "gemini_session_key"),
-            help="مفتاح Google AI Studio الخاص بـ Gemini.",
-        )
-page = st.sidebar.radio("القائمة", PAGES)
+    provider = st.session_state.get("llm_provider", "5abeer")
+    has_api_key = bool(gemini_analysis.get_gemini_api_key())
+    api_label = "API جاهز" if has_api_key else "إعداد API"
+
+    with st.container(key="app_topbar"):
+        brand_col, api_col, menu_col = st.columns([6, 1.7, 1.1], gap="small")
+        with brand_col:
+            st.markdown(
+                '<div class="app-brand">'
+                '<span class="app-brand-mark">⌂</span>'
+                '<div><div class="app-brand-title">StudyBuddy</div>'
+                '<div class="app-brand-caption">دفتر مذاكرتك</div></div>'
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+        # Keep provider setup first in the header so it is visible before study actions.
+        with api_col:
+            with st.popover(f"🔑 {api_label}", use_container_width=True):
+                st.markdown("### إعداد الـAPI")
+                st.selectbox(
+                    "مزود النموذج",
+                    ["5abeer", "Google Gemini", "OpenRouter"],
+                    key="llm_provider",
+                )
+                provider = st.session_state.get("llm_provider", "5abeer")
+                if provider == "5abeer":
+                    st.session_state.setdefault(
+                        "_khabeer_session_key",
+                        st.session_state.get("khabeer_session_key", ""),
+                    )
+                    st.text_input(
+                        "مفتاح 5abeer API",
+                        type="password",
+                        key="_khabeer_session_key",
+                        on_change=remember_provider_key,
+                        args=("_khabeer_session_key", "khabeer_session_key"),
+                    )
+                    st.caption("متوافق مع OpenAI · النموذج gemini-4-argon")
+                elif provider == "OpenRouter":
+                    st.session_state.setdefault("openrouter_model", gemini_analysis.OPENROUTER_DEFAULT_MODEL)
+                    st.session_state.setdefault(
+                        "_openrouter_session_key",
+                        st.session_state.get("openrouter_session_key", ""),
+                    )
+                    st.text_input(
+                        "مفتاح OpenRouter API",
+                        type="password",
+                        key="_openrouter_session_key",
+                        on_change=remember_provider_key,
+                        args=("_openrouter_session_key", "openrouter_session_key"),
+                    )
+                    st.text_input(
+                        "معرّف النموذج",
+                        key="openrouter_model",
+                        help="مثال: openai/gpt-4o-mini. استخدم المعرّف الظاهر في OpenRouter.",
+                    )
+                    st.caption("متوافق مع OpenAI · يمكنك اختيار أي نموذج متاح في حسابك على OpenRouter.")
+                else:
+                    st.session_state.setdefault(
+                        "_gemini_session_key",
+                        st.session_state.get("gemini_session_key", ""),
+                    )
+                    st.text_input(
+                        "مفتاح Gemini API",
+                        type="password",
+                        key="_gemini_session_key",
+                        on_change=remember_provider_key,
+                        args=("_gemini_session_key", "gemini_session_key"),
+                    )
+                    st.caption("مفتاح Google AI Studio.")
+                st.caption("المفتاح المدخل هنا يظل في جلسة التطبيق فقط.")
+                if has_api_key:
+                    st.success("المفتاح متاح للمزود المختار.")
+                else:
+                    st.info("أدخل مفتاح الـAPI قبل إنشاء الملخصات أو الاختبارات.")
+
+        with menu_col:
+            with st.popover("☰ القائمة", use_container_width=True):
+                st.radio(
+                    "التنقل بين صفحات StudyBuddy",
+                    PAGES,
+                    label_visibility="collapsed",
+                    key="nav_page",
+                )
+
+
+render_app_header()
+page = st.session_state.get("nav_page", PAGES[0])
+if page not in PAGES:
+    page = PAGES[0]
 
 if page == PAGES[0]:
     show_home()
@@ -1049,8 +1642,10 @@ elif page == PAGES[2]:
 elif page == PAGES[3]:
     review_tools.show_review_page(st.session_state.courses, load_course_files_metadata, get_course_files_dir, is_safe_path, get_db_connection, gemini_analysis.load_analysis)
 elif page == PAGES[4]:
-    show_coming_soon("🗓️ خطة المذاكرة", "المرحلة 8")
+    study_plan.show_study_plan_page(
+        st.session_state.courses, get_db_connection, review_tools.course_review_summary(get_db_connection))
 elif page == PAGES[5]:
-    quiz_generation.show_performance_page(st.session_state.courses, get_db_connection)
+    quiz_generation.show_performance_page(
+        st.session_state.courses, get_db_connection, review_summary=review_tools.course_review_summary(get_db_connection))
 elif page == PAGES[6]:
-    chat_page.show_chat_page(st.session_state.courses, load_course_files_metadata, get_course_files_dir, is_safe_path, get_db_connection, gemini_analysis.load_analysis)
+    open_chat_page()
